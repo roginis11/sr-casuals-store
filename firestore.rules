@@ -1,0 +1,225 @@
+rules_version = '2';
+
+/*
+  SR CASUALS - Firestore Security Rules  (PHASE 2 DRAFT)
+
+  STATUS: DRAFT. NOT PRODUCTION-READY until every test in
+  docs/RULES_TEST_PLAN.md has been run in the Firebase Rules Playground
+  and passed. Nobody has run these rules yet.
+
+  Principles
+  - Default deny: anything not matched below is refused.
+  - Admin = a document exists at admins/{uid}. Only the owner creates it,
+    by hand, in the Firebase console. No website code can write to admins.
+  - Customers never write products, categories, stock, order status or roles.
+  - Hiding buttons is NOT security. These rules are.
+
+  Known limitations (read docs/RULES_TEST_PLAN.md section 3):
+  - Rules cannot recompute prices from products for a whole order, so a
+    tampered order price is possible; the admin checks prices at Confirm.
+  - Queries must match the rules (see notes at each collection).
+  - An order with its items must be saved in ONE batched write
+    (max about 15 items per order; Firestore limits rule lookups per batch).
+*/
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helper functions ----------
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Admin = document admins/{uid} exists (created manually in the console).
+    function isAdmin() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function validStatus(s) {
+      return s in ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'];
+    }
+
+    function validSize(s) {
+      return s in ['S', 'M', 'L', 'XL', 'XXL'];
+    }
+
+    // ---------- admins ----------
+    // A signed-in user may read ONLY their own admins document
+    // (so the interface can show/hide admin links). Nobody can write
+    // from the website. Create/delete these documents in the console.
+    match /admins/{uid} {
+      allow get: if isOwner(uid);
+      allow list, create, update, delete: if false;
+    }
+
+    // ---------- users (customer profile) ----------
+    // There is deliberately NO role field. A client cannot become admin by
+    // editing their profile because roles are not stored here.
+    function validUserData(d) {
+      return d.keys().hasOnly(['fullName', 'email', 'phone', 'defaultAddress', 'createdAt'])
+        && d.keys().hasAll(['fullName', 'email', 'createdAt'])
+        && d.fullName is string && d.fullName.size() > 0 && d.fullName.size() <= 80
+        && d.email is string
+        && (!('phone' in d) || (d.phone is string && d.phone.size() <= 20))
+        && (!('defaultAddress' in d) || d.defaultAddress is map);
+    }
+
+    match /users/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isOwner(uid)
+        && validUserData(request.resource.data)
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.createdAt == request.time;
+
+      allow update: if isOwner(uid)
+        && validUserData(request.resource.data)
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.createdAt == resource.data.createdAt;
+
+      allow delete: if false;
+
+      // ---------- cart (private to the customer) ----------
+      // unitPrice here is only for DISPLAY. The order stores its own snapshot.
+      function validCartItem(d) {
+        return d.keys().hasOnly(['productId', 'productName', 'imageUrl', 'colour', 'size',
+                                 'quantity', 'unitPrice', 'isCustom', 'customizationCharge',
+                                 'design', 'addedAt'])
+          && d.keys().hasAll(['productId', 'productName', 'colour', 'size',
+                              'quantity', 'unitPrice', 'isCustom'])
+          && d.productId is string
+          && d.productName is string
+          && d.colour is string
+          && validSize(d.size)
+          && d.quantity is int && d.quantity >= 1 && d.quantity <= 20
+          && d.unitPrice is number && d.unitPrice >= 0
+          && d.isCustom is bool
+          && (!('customizationCharge' in d) || (d.customizationCharge is number && d.customizationCharge >= 0))
+          && (!('design' in d) || d.design is map);
+      }
+
+      match /cartItems/{itemId} {
+        allow get, list, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid) && validCartItem(request.resource.data);
+      }
+    }
+
+    // ---------- categories ----------
+    // Public may read ACTIVE categories only. Queries must include
+    // where("isActive", "==", true) or they are refused.
+    match /categories/{slug} {
+      allow get, list: if resource.data.isActive == true || isAdmin();
+      allow create, update: if isAdmin()
+        && request.resource.data.name is string
+        && request.resource.data.isActive is bool;
+      allow delete: if isAdmin();
+    }
+
+    // ---------- products ----------
+    // Public may read ACTIVE products only (same query note as categories).
+    // Only an admin can create/change/delete products, prices and stock.
+    match /products/{productId} {
+      allow get, list: if resource.data.isActive == true || isAdmin();
+      allow create, update: if isAdmin()
+        && request.resource.data.name is string
+        && request.resource.data.categoryId is string
+        && request.resource.data.basePrice is number
+        && request.resource.data.basePrice >= 0
+        && request.resource.data.isActive is bool;
+      allow delete: if isAdmin();
+    }
+
+    // ---------- orders ----------
+    // A customer may CREATE an order for themselves, only as Pending / COD.
+    // After that only an admin can change it, and only 3 fields.
+    function validNewOrder(d) {
+      return d.keys().hasOnly(['userId', 'orderNumber', 'status', 'customer', 'shippingAddress',
+                               'paymentMethod', 'itemsSubtotal', 'customizationTotal',
+                               'deliveryCharge', 'total', 'stockDeducted',
+                               'createdAt', 'updatedAt'])
+        && d.keys().hasAll(['userId', 'orderNumber', 'status', 'customer', 'shippingAddress',
+                            'paymentMethod', 'itemsSubtotal', 'customizationTotal',
+                            'deliveryCharge', 'total', 'stockDeducted',
+                            'createdAt', 'updatedAt'])
+        && d.userId == request.auth.uid
+        && d.orderNumber is string && d.orderNumber.size() <= 30
+        && d.status == 'Pending'
+        && d.paymentMethod == 'COD'
+        && d.stockDeducted == false
+        && d.customer is map
+        && d.shippingAddress is map
+        && d.itemsSubtotal is number && d.itemsSubtotal >= 0
+        && d.customizationTotal is number && d.customizationTotal >= 0
+        && d.deliveryCharge == 0
+        && d.total == d.itemsSubtotal + d.customizationTotal + d.deliveryCharge
+        && d.createdAt == request.time
+        && d.updatedAt == request.time;
+    }
+
+    match /orders/{orderId} {
+      // Customer queries must use where("userId", "==", <their uid>).
+      allow get, list: if isSignedIn()
+        && (resource.data.userId == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn() && validNewOrder(request.resource.data);
+
+      // Admin may change ONLY status, stockDeducted and updatedAt.
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status', 'stockDeducted', 'updatedAt'])
+        && validStatus(request.resource.data.status)
+        && request.resource.data.stockDeducted is bool
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if false;
+
+      // ---------- order items (snapshots) ----------
+      // An item may be created ONLY in the same batched write as its order:
+      // the order must belong to the caller and its createdAt must equal
+      // request.time (the same time stamp as this batch).
+      function itemBelongsToNewOrder() {
+        let o = getAfter(/databases/$(database)/documents/orders/$(orderId)).data;
+        return o.userId == request.auth.uid && o.createdAt == request.time;
+      }
+
+      function validOrderItem(d) {
+        return d.keys().hasOnly(['productId', 'productName', 'imageUrl', 'colour', 'size',
+                                 'quantity', 'unitPrice', 'customizationCharge',
+                                 'lineTotal', 'isCustom', 'design'])
+          && d.keys().hasAll(['productId', 'productName', 'colour', 'size', 'quantity',
+                              'unitPrice', 'customizationCharge', 'lineTotal', 'isCustom'])
+          && d.productId is string
+          && d.productName is string
+          && d.colour is string
+          && validSize(d.size)
+          && d.quantity is int && d.quantity >= 1 && d.quantity <= 20
+          && d.unitPrice is number && d.unitPrice >= 0
+          && d.customizationCharge is number && d.customizationCharge >= 0
+          && d.lineTotal == (d.unitPrice + d.customizationCharge) * d.quantity
+          && d.isCustom is bool
+          && (!('design' in d) || d.design is map);
+      }
+
+      match /items/{itemId} {
+        allow get, list: if isSignedIn()
+          && (get(/databases/$(database)/documents/orders/$(orderId)).data.userId == request.auth.uid
+              || isAdmin());
+
+        allow create: if isSignedIn()
+          && itemBelongsToNewOrder()
+          && validOrderItem(request.resource.data);
+
+        allow update, delete: if false;
+      }
+    }
+
+    // Everything else (no matching rule) is denied by default.
+  }
+}
