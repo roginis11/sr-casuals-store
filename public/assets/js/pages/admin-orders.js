@@ -61,7 +61,7 @@ async function showOrder(id) {
 
   // status actions
   const next = NEXT_STATUS[o.status] || [];
-  const anyHardProblem = checks.some((x) => !x.exists || !x.stockOk);
+  const anyHardProblem = checks.some((x) => !x.exists || !x.active || !x.stockOk);
   const anyPriceChange = checks.some((x) => x.priceChanged);
   const accept = h("input", { type: "checkbox", id: "accept" });
   const actions = h("div", { class: "row" });
@@ -76,7 +76,9 @@ async function showOrder(id) {
       }
       if (s === "Cancelled" && !confirm(o.stockDeducted ? "Cancel this order? Stock will be returned." : "Cancel this order?")) return;
       try {
-        await changeOrderStatus(o.id, s);
+        await changeOrderStatus(o.id, s, {
+        acceptPriceChange: s === "Confirmed" && anyPriceChange && accept.checked
+      });
         o.status = s; if (s === "Confirmed") o.stockDeducted = true; if (s === "Cancelled") o.stockDeducted = false;
         toast("Status updated to " + s);
         orders = await getAllOrders();
@@ -99,7 +101,7 @@ async function showOrder(id) {
     h("h2", { text: "Items" }), h("div", {}, itemBlocks),
     msg,
     next.length ? h("div", { class: "stack", style: "margin-top:14px" },
-      o.status === "Pending" && anyHardProblem ? h("div", { class: "notice error", text: "This order cannot be confirmed: a product is missing or stock is too low. Fix the stock in Products, or cancel the order." }) : null,
+      o.status === "Pending" && anyHardProblem ? h("div", { class: "notice error", text: "This order cannot be confirmed: a product is missing, inactive, or has insufficient stock. Check the product status and stock in Products, or cancel the order." }) : null,
       o.status === "Pending" && anyPriceChange ? h("label", { class: "check" }, accept, "I checked the price difference and accept the order's prices.") : null,
       h("div", {}, h("span", { class: "label", text: "Change status" }), actions)) : h("p", { class: "muted", text: "This order is " + o.status + ". No further changes." }));
 }

@@ -30,12 +30,12 @@ beforeEach(async () => {
   await env.clearFirestore();
   await env.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
-    await setDoc(doc(db, "admins/adminX"), { note: "owner" });
+    await setDoc(doc(db, "users/adminX"), { fullName: "Admin", email: "adminX@test.local", createdAt: new Date(), isAdmin: true });
     await setDoc(doc(db, "categories/mens"), { name: "Men's", isActive: true });
     await setDoc(doc(db, "categories/old"), { name: "Old", isActive: false });
     await setDoc(doc(db, "products/p1"), product());
     await setDoc(doc(db, "products/p2"), product({ name: "Hidden", isActive: false }));
-    await setDoc(doc(db, "users/custA"), { fullName: "A", email: "custA@test.local", createdAt: new Date() });
+    await setDoc(doc(db, "users/custA"), { fullName: "A", email: "custA@test.local", createdAt: new Date(), isAdmin: false });
     await setDoc(doc(db, "users/custA/cartItems/c1"), { productId: "p1", productName: "Tee", colour: "Black", size: "M", quantity: 1, unitPrice: 499, isCustom: false });
     await setDoc(doc(db, "orders/o1"), { ...order("custA"), createdAt: new Date(), updatedAt: new Date() });
     await setDoc(doc(db, "orders/o1/items/i1"), item());
@@ -69,22 +69,36 @@ describe("products and categories", () => {
   it("admin cannot save a product with a negative price", () => assertFails(setDoc(doc(user("adminX"), "products/pY"), product({ basePrice: -5 }))));
 });
 
-describe("admins collection", () => {
-  it("a user can read only their own admins document", async () => {
-    await assertSucceeds(getDoc(doc(user("adminX"), "admins/adminX")));
-    await assertFails(getDoc(doc(user("custA"), "admins/adminX")));
-    await assertFails(getDoc(doc(guest(), "admins/adminX")));
+describe("admin access", () => {
+  it("admin flag grants admin access", async () => {
+    await assertSucceeds(getDoc(doc(user("adminX"), "products/p2")));
+    await assertSucceeds(getDoc(doc(user("adminX"), "users/custA")));
   });
-  it("nobody can write admins from the client, even an admin", async () => {
-    await assertFails(setDoc(doc(user("custA"), "admins/custA"), { note: "me" }));
-    await assertFails(setDoc(doc(user("adminX"), "admins/custB"), { note: "x" }));
-    await assertFails(deleteDoc(doc(user("adminX"), "admins/adminX")));
-    await assertFails(getDocs(collection(user("adminX"), "admins")));
+
+  it("customers cannot grant themselves admin access", async () => {
+    await assertFails(updateDoc(doc(user("custA"), "users/custA"), {
+      isAdmin: true
+    }));
+  });
+
+  it("customers cannot change another user's admin flag", async () => {
+    await assertFails(updateDoc(doc(user("custA"), "users/adminX"), {
+      isAdmin: false
+    }));
+  });
+
+  it("nobody can create an admin profile from the client", async () => {
+    await assertFails(setDoc(doc(user("custB"), "users/custB"), {
+      fullName: "B",
+      email: "custB@test.local",
+      createdAt: serverTimestamp(),
+      isAdmin: true
+    }));
   });
 });
 
 describe("users and cart", () => {
-  const profile = (extra = {}) => ({ fullName: "B", email: "custB@test.local", createdAt: serverTimestamp(), ...extra });
+  const profile = (extra = {}) => ({ fullName: "B", email: "custB@test.local", createdAt: serverTimestamp(), isAdmin: false, ...extra });
   it("owner reads own profile; others cannot", async () => {
     await assertSucceeds(getDoc(doc(user("custA"), "users/custA")));
     await assertFails(getDoc(doc(user("custB"), "users/custA")));
@@ -168,13 +182,71 @@ describe("orders", () => {
     await assertSucceeds(getDoc(doc(user("adminX"), "orders/o1")));
     await assertSucceeds(getDocs(collection(user("adminX"), "orders/o1/items")));
   });
-  it("admin may change only status, stockDeducted and updatedAt", async () => {
+  it("admin may change only status fields and must follow valid transitions", async () => {
     const a = user("adminX");
-    await assertSucceeds(updateDoc(doc(a, "orders/o1"), { status: "Confirmed", stockDeducted: true, updatedAt: serverTimestamp() }));
-    await assertFails(updateDoc(doc(a, "orders/o1"), { total: 1, updatedAt: serverTimestamp() }));
-    await assertFails(updateDoc(doc(a, "orders/o1"), { userId: "adminX", updatedAt: serverTimestamp() }));
-    await assertFails(updateDoc(doc(a, "orders/o1"), { status: "Teleported", updatedAt: serverTimestamp() }));
-    await assertFails(updateDoc(doc(a, "orders/o1"), { status: "Shipped" }));
+    const ref = doc(a, "orders/o1");
+
+    // Pending cannot skip directly to Shipped.
+    await assertFails(updateDoc(ref, {
+      status: "Shipped",
+      stockDeducted: true,
+      updatedAt: serverTimestamp()
+    }));
+
+    // Pending -> Confirmed.
+    await assertSucceeds(updateDoc(ref, {
+      status: "Confirmed",
+      stockDeducted: true,
+      updatedAt: serverTimestamp()
+    }));
+
+    // Confirmed -> Processing.
+    await assertSucceeds(updateDoc(ref, {
+      status: "Processing",
+      stockDeducted: true,
+      updatedAt: serverTimestamp()
+    }));
+
+    // Processing -> Shipped.
+    await assertSucceeds(updateDoc(ref, {
+      status: "Shipped",
+      stockDeducted: true,
+      updatedAt: serverTimestamp()
+    }));
+
+    // Shipped -> Delivered.
+    await assertSucceeds(updateDoc(ref, {
+      status: "Delivered",
+      stockDeducted: true,
+      updatedAt: serverTimestamp()
+    }));
+
+    // Delivered cannot move backwards or be cancelled.
+    await assertFails(updateDoc(ref, {
+      status: "Cancelled",
+      stockDeducted: true,
+      updatedAt: serverTimestamp()
+    }));
+
+    // Other order fields remain protected.
+    await assertFails(updateDoc(ref, {
+      total: 1,
+      updatedAt: serverTimestamp()
+    }));
+
+    await assertFails(updateDoc(ref, {
+      userId: "adminX",
+      updatedAt: serverTimestamp()
+    }));
+
+    await assertFails(updateDoc(ref, {
+      status: "Teleported",
+      updatedAt: serverTimestamp()
+    }));
+
+    await assertFails(updateDoc(ref, {
+      status: "Pending"
+    }));
   });
   it("nobody can delete orders or change items, even an admin", async () => {
     await assertFails(deleteDoc(doc(user("adminX"), "orders/o1")));

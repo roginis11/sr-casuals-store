@@ -272,51 +272,132 @@ export async function checkOrderItems(items) {
    - Cancelled before Shipped: stock is restored if it was deducted (once).
   Other changes only change the status.
 */
-export async function changeOrderStatus(orderId, newStatus) {
+export async function changeOrderStatus(orderId, newStatus, options = {}) {
   const orderRef = doc(db, "orders", orderId);
   const itemsSnap = await getDocs(collection(orderRef, "items"));
   const items = itemsSnap.docs.map((d) => d.data());
+
+  if (!items.length && newStatus === "Confirmed") {
+    throw fail("This order has no items and cannot be confirmed.");
+  }
+
+  const acceptPriceChange = options.acceptPriceChange === true;
+
   await runTransaction(db, async (tx) => {
     const oSnap = await tx.get(orderRef);
     if (!oSnap.exists()) throw fail("Order not found.");
+
     const o = oSnap.data();
-    if (!(NEXT_STATUS[o.status] || []).includes(newStatus)) throw fail(`An order that is ${o.status} cannot be changed to ${newStatus}.`);
+
+    if (!(NEXT_STATUS[o.status] || []).includes(newStatus)) {
+      throw fail(`An order that is ${o.status} cannot be changed to ${newStatus}.`);
+    }
 
     const deduct = newStatus === "Confirmed" && !o.stockDeducted;
     const restore = newStatus === "Cancelled" && o.stockDeducted === true;
 
-    const changes = {}; // productId -> { size: delta }
+    const changes = {};
     if (deduct || restore) {
       const sign = deduct ? -1 : 1;
+
       for (const i of items) {
+        if (!i.productId || !i.size || !Number.isInteger(i.quantity) || i.quantity < 1) {
+          throw fail("An order item contains invalid product, size, or quantity data.");
+        }
+
         changes[i.productId] = changes[i.productId] || {};
-        changes[i.productId][i.size] = (changes[i.productId][i.size] || 0) + sign * i.quantity;
+        changes[i.productId][i.size] =
+          (changes[i.productId][i.size] || 0) + sign * i.quantity;
       }
     }
-    const pids = Object.keys(changes);
+
+    const pids = [...new Set([
+      ...items.map((i) => i.productId),
+      ...Object.keys(changes)
+    ])];
+
     const pSnaps = [];
-    for (const pid of pids) pSnaps.push(await tx.get(doc(db, "products", pid))); // all reads before writes
+    for (const pid of pids) {
+      pSnaps.push(await tx.get(doc(db, "products", pid)));
+    }
+
+    const productMap = new Map(pids.map((pid, idx) => [pid, pSnaps[idx]]));
+
+    if (deduct) {
+      for (const i of items) {
+        const snap = productMap.get(i.productId);
+
+        if (!snap || !snap.exists()) {
+          throw fail("A product in this order no longer exists. Cannot confirm.");
+        }
+
+        const p = snap.data();
+
+        if (p.isActive !== true) {
+          throw fail(`"${p.name || i.productName}" is no longer active. Cannot confirm.`);
+        }
+
+        if (!p.sizes?.[i.size] || p.sizes[i.size].available !== true) {
+          throw fail(`Size ${i.size} of "${p.name || i.productName}" is unavailable.`);
+        }
+
+        if (i.isCustom && p.isCustomizable !== true) {
+          throw fail(`"${p.name || i.productName}" can no longer be customized.`);
+        }
+
+        const currentPrice = p.basePrice;
+        const currentCharge = p.customizationCharge || 0;
+        const priceChanged =
+          currentPrice !== i.unitPrice ||
+          (i.isCustom && currentCharge !== i.customizationCharge);
+
+        if (priceChanged && !acceptPriceChange) {
+          throw fail("The product price changed. Review the latest price and explicitly accept the difference before confirming.");
+        }
+      }
+    }
 
     const writes = [];
-    pids.forEach((pid, idx) => {
-      const snap = pSnaps[idx];
-      if (!snap.exists()) {
-        if (deduct) throw fail("A product in this order no longer exists. Cannot confirm.");
-        return; // restoring stock of a deleted product: nothing to restore
+
+    for (const pid of Object.keys(changes)) {
+      const snap = productMap.get(pid);
+
+      if (!snap || !snap.exists()) {
+        if (deduct) {
+          throw fail("A product in this order no longer exists. Cannot confirm.");
+        }
+        continue;
       }
+
       const p = snap.data();
       const upd = {};
+
       for (const [size, delta] of Object.entries(changes[pid])) {
-        const cur = Number.isInteger(p.sizes?.[size]?.stock) ? p.sizes[size].stock : 0;
+        const cur = Number.isInteger(p.sizes?.[size]?.stock)
+          ? p.sizes[size].stock
+          : 0;
+
+        if (deduct && p.sizes?.[size]?.available !== true) {
+          throw fail(`Size ${size} of "${p.name}" is unavailable.`);
+        }
+
         const next = cur + delta;
-        if (next < 0) throw fail(`Not enough stock for "${p.name}" size ${size} (have ${cur}).`);
+
+        if (next < 0) {
+          throw fail(`Not enough stock for "${p.name}" size ${size} (have ${cur}).`);
+        }
+
         upd[`sizes.${size}.stock`] = next;
       }
+
       upd.updatedAt = serverTimestamp();
       writes.push([snap.ref, upd]);
-    });
+    }
 
-    for (const [ref, upd] of writes) tx.update(ref, upd);
+    for (const [ref, upd] of writes) {
+      tx.update(ref, upd);
+    }
+
     tx.update(orderRef, {
       status: newStatus,
       stockDeducted: deduct ? true : restore ? false : (o.stockDeducted === true),

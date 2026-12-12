@@ -1,8 +1,8 @@
 /*
   SR CASUALS - authentication and access checks.
-  Customers and admin use the same login. Admin = a document admins/{uid}
-  created by the owner in the Firebase console. The page checks below only
-  decide what to SHOW; Firestore Security Rules are the real protection.
+  Customers and admin use the same login.
+  Admin access is controlled by users/{uid}.isAdmin.
+  Firestore Security Rules provide the real protection.
 */
 import {
   auth, db, doc, getDoc, setDoc, serverTimestamp, checkIsAdmin,
@@ -16,16 +16,10 @@ export async function getUser() {
   return auth.currentUser;
 }
 
-let adminUid = null;
-let adminValue = false;
 export async function isAdmin(user) {
   if (!user) return false;
-  if (adminUid === user.uid) return adminValue;
-  adminValue = await checkIsAdmin(user);
-  adminUid = user.uid;
-  return adminValue;
+  return await checkIsAdmin(user);
 }
-
 export function friendlyAuthError(err) {
   const code = err && err.code ? String(err.code) : "";
   const map = {
@@ -44,19 +38,28 @@ export function friendlyAuthError(err) {
 }
 
 // Make sure a users/{uid} profile exists (creates it if the first attempt failed earlier).
+	// Make sure a users/{uid} profile exists.
 export async function ensureProfile(user, fullName, phone) {
   const ref = doc(db, "users", user.uid);
   const snap = await getDoc(ref);
+
   if (snap.exists()) return;
+
   const data = {
-    fullName: (fullName || user.displayName || (user.email || "Customer").split("@")[0]).slice(0, 80),
+    fullName: (
+      fullName ||
+      user.displayName ||
+      (user.email || "Customer").split("@")[0]
+    ).slice(0, 80),
     email: user.email,
-    createdAt: serverTimestamp()
+    createdAt: serverTimestamp(),
+    isAdmin: false
   };
+
   if (phone) data.phone = phone;
+
   await setDoc(ref, data);
 }
-
 export async function register({ fullName, email, password, phone }) {
   const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
   try { await updateProfile(cred.user, { displayName: fullName.trim() }); } catch (e) { /* not critical */ }
